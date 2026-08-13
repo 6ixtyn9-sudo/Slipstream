@@ -452,3 +452,295 @@ ROI in B does not beat the population baseline by `GATES.min_cohort_edge`,
 the thesis is dead and Slipstream stops here.
 
 Establish the usable-history boundary first; the split date depends on it.
+
+---
+
+## Adversarial repair pass — 2026-08-12
+
+The repository was re-run against the live public APIs on 2026-08-12. The
+original green unit base was real, but the live persistence instrument had
+several correctness failures that made its zero-eligibility result too easy to
+misread as a thesis result.
+
+### What was actually broken
+
+1. The Data API adapter relied on the moving default user-history window. It
+did not send `start` or `end`, so a wallet with older scoreable trades could be
+sampled only from its recent activity. Historical windows are now explicit and
+are recursively split when the Data API page cap is reached.
+2. The adapter did not make the `takerOnly` choice explicit. Research
+attribution now requests maker and taker fills with `takerOnly=false`; omitting
+maker fills changes both net shares and cost.
+3. `fetch_wallet_history` and the live-feed sampler assumed the requested page
+size was the returned page size. They now advance by the actual row count and
+fail rather than silently walking past the Data API offset budget.
+4. The old persistence script compared the cohort with its complement while
+the task contract requires the cohort against all eligible-A wallets. The
+report now emits `population_roi_B` for the all-eligible population and uses it
+for the edge and shuffled baseline.
+5. The old script exited before writing a report when overlap or period-B stake
+was absent. Every guarded run now writes a JSON diagnostic with `status`, skip
+counts, clipping, failures, and no fabricated verdict.
+6. Position netting used float tolerances, silently discarded malformed rows,
+and treated a missing slug as one market. It now uses decimal accumulation,
+counts invalid rows, follows the exact non-positive rules, and falls back to
+conditionId as market identity.
+7. The ranking window could use an outcome that had not resolved by the split,
+which is look-ahead leakage. Period A now only admits markets whose
+`closedTime` is before the split; Period B uses the currently available clean
+resolution map. Any earlier report without `rankable_A_resolutions` is not a
+valid persistence result.
+8. The first full wallet run was operationally impractical: after three hours
+it had reached only wallet 14 and was receiving HTTP 500/429 responses. Data
+pages now use the current larger public page size, 429 Retry-After is respected,
+and wallet results checkpoint to `localdata/persistence_progress.jsonl`;
+`localdata/persistence_wallets.json` freezes the sample so an interrupted run
+can resume the same wallet list.
+
+### Live checks after the repair
+
+- `pytest -q`: 25 passed.
+- Public probe: 6/6 checks passed.
+- Boundary scan: 2,100 closed markets reached before Gamma returned HTTP 422;
+  all 11 observed closed-time months from 2025-10 through 2026-08 were 100%
+  cleanly resolvable. Boundary: `2025-10-01`.
+- A wallet-first run with the public-feed sample still produced zero eligible
+  period-A wallets. It wrote `status=insufficient_overlap`; this is an
+  instrument/sample failure, not evidence that wallet skill is absent.
+- A market-first backfill mode was added as an explicitly biased diagnostic.
+  It selects resolved markets by volume, reports capped market pages, and is
+  not interchangeable with the random-wallet experiment.
+
+The correct next interpretation is therefore: the former "THESIS UNTESTABLE"
+entry was directionally right about sample intersection but was not a valid
+falsification result. Do not call the thesis rejected from a zero-eligibility
+wallet-first run. Do not call it supported from a market-first backfill without
+recording the selection bias and per-market clipping.
+
+A more efficient market-first route is now available as `data_source=market_batch`.
+The Data API accepts a comma-separated conditionId filter, allowing frozen
+resolved-market batches to be fetched in a small number of requests. Batches
+are recursively split when the response cap is reached; single-market caps are
+reported rather than treated as complete. This is still a biased market-first
+experiment, but it avoids the wallet-history rate-limit trap.
+
+### 2026-08-12 market-backfill diagnostic numbers
+
+A deliberately non-canonical run used `--data-source market
+--backfill-markets 100 --max-market-trades 5000 --cohort-top-n 10` with split
+`2026-06-01`. It found 27 eligible-A wallets from 52,651 historical-market
+wallets. Only 1 cohort wallet and 8 population wallets cleared the B-period
+minimum. The reported B ROI was 18.83% for the cohort and 5.18% for the
+all-eligible population, giving a nominal +13.65 percentage-point edge. The
+20-shuffle null was -5.87% ± 23.67%; the real edge was inside one standard
+deviation. 80 A markets and 19 B markets hit the 5,000-row cap.
+
+The stored report was generated before the Period A resolution-time cutoff
+was added. It is now marked `stale_pre_temporal_cutoff` and must not be used as
+a persistence result. Even before that correction, its nominal edge was noise,
+clipped, and underpowered. It only shows that the market-first route can
+produce historical overlap; it does not answer persistence.
+
+---
+
+## Pre-trust audit questions — 2026-08-13
+
+The process is not trusted merely because tests pass. Before accepting any
+positive edge, answer these questions from the report and, where necessary,
+from a frozen raw-data snapshot:
+
+1. **Temporal availability:** was every Period A outcome already resolved by
+the split? The runner now enforces `rankable_A_resolutions` using `closedTime`.
+2. **Universe exclusions:** are oracle-judgement slugs excluded from both the
+resolution map and market backfill? The configured exclusion filter is now
+wired into the runner.
+3. **Completeness:** are `truncated_wallets` and `wallet_failures` zero or
+small enough to audit? Did every historical window reach its requested start
+and end without crossing the Data API offset cap?
+4. **Trade semantics:** does `side` describe the proxy wallet's side for both
+maker and taker rows, and are exact duplicate fills absent? The raw rows must
+be sampled and reconciled before trusting netting.
+5. **Inventory crossing the split:** do buys before the split and sells after
+it create cross-period positions? Those groups need a declared treatment; they
+must not silently become a full A payout plus a discarded B sale.
+6. **Economic basis:** the current ROI is gross before fees and rebates. Does
+the edge survive venue fees, rebates, slippage, and the delay between a public
+fill and a follower's fill?
+7. **Selection and survivorship:** would the result persist for a frozen wallet
+sample, a separate market sample, and more than one split date? Do not switch
+between wallet-first and market-first after seeing the sign of the edge.
+8. **Null calibration:** does the result survive more than the mandated 20
+shuffles, alternative seeds, and a held-out time split? A one-standard-
+deviation null check is a warning, not strong evidence.
+9. **Reproducibility:** are the exact wallet list, query windows, API response
+metadata, resolution snapshot, code revision, and report timestamp saved? A
+live re-fetch is a new experiment, not a reproduction of the old one.
+10. **Actionability:** even a statistically persistent wallet must be tested
+for post-trade price movement before any follower or capital decision.
+
+If any answer is unknown, the correct label is **instrument incomplete**, not
+`THESIS SUPPORTED` or `THESIS REJECTED`.
+
+### Batched market-first diagnostic — 2026-08-13
+
+The wallet-first route was operationally rejected after a bounded run found
+`eligible_A=1`, `truncated_wallets=172/300`, and 92.2% unresolved skipped
+groups. A better acquisition was then tested using the public Data API's
+comma-separated market filter, with recursive batch splitting and no clipped
+or failed batches.
+
+Run parameters: split `2026-06-01`, 600 highest-volume usable A markets, 593
+usable B markets, batch size 20, maximum 10,000 rows per batch, top-50 cohort.
+Results: `eligible_A=79`, cohort B wallets `17`, population B wallets `28`,
+cohort gross ROI `-1.167%`, population gross ROI `-1.348%`, edge `+0.180`
+percentage points. The 20-shuffle null was `-0.665% ± 2.208%`; the real edge
+was inside one standard deviation. Batch clipping and batch errors were both
+zero.
+
+Verdict: **WEAK / INCONCLUSIVE — NOISE-INDISTINGUISHABLE**. This is a stronger
+instrument result than wallet-first, but it is still a non-random high-volume
+market sample, has a small B cohort, and uses gross pre-fee ROI. It does not
+support a follower or capital decision. It is evidence against a broad,
+reliably persistent edge in this selected liquid-market sample, not a universal
+rejection of the underlying hypothesis.
+
+---
+
+## Reusable preflight protocol for future research
+
+The repeated repair rounds exposed a general process rule. A task brief is not
+complete merely because it specifies code deliverables. Before implementation,
+the agent must prove that the proposed data path can answer the question.
+
+### Required preflight
+
+- Define the claim, unit of analysis, decision use, and stop conditions.
+- Treat old handover measurements and API assumptions as hypotheses; verify
+  current live endpoint fields, filters, ordering, caps, semantics, and rate
+  limits.
+- Run a small intersection probe before a long run. Confirm scoreable Period A
+  and Period B observations, not merely reachable rows.
+- Enforce temporal availability: Period A outcomes must be known by the split;
+  cross-period inventory must have an explicit treatment.
+- Estimate request count, runtime, rate-limit exposure, and API offset risk.
+  No hundreds-wallet run starts without progress output, a frozen sample, and
+  checkpoint/resume.
+- Freeze parameters, wallet or market sample, resolution snapshot, and code
+  revision before measuring. Save raw-page metadata and failed/clipped pages.
+- Promote a pilot to a full run only when completeness and overlap gates pass.
+
+### Decision taxonomy
+
+`instrument_incomplete` means the data path cannot answer the question.
+`underpowered` means the path works but the sample is too small. `noise` means
+the edge is indistinguishable from the pre-declared null. `thesis_rejected`
+and `thesis_supported` are allowed only after the first three classes have been
+ruled out.
+
+### Architecture rule
+
+Use wallet-first only when historical wallet windows have adequate resolved
+market overlap. Otherwise use the batched resolved-market route as a separate,
+explicitly selection-biased experiment. Do not change routes, gates, or split
+dates after seeing the sign of a result without logging a new experiment.
+
+### Fade-the-losers diagnostic — 2026-08-13
+
+Using the same 600-A/593-B batched market snapshot, bottom-A wallets were
+ranked by lowest Wilson lower bound, then lowest gross ROI. The fade transform
+bought the binary complement at the frictionless price `1-p`; it is not an
+execution or fee model.
+
+Results: 70 eligible-A wallets, bottom cohort size 50, 23 fade-cohort wallets
+and 28 fade-population wallets with qualifying B data. Direct bottom-wallet ROI
+in B was `-16.73%`. The frictionless fade cohort ROI was `+0.957%`, fade
+population ROI was `+0.654%`, and fade edge was `+0.304` percentage points. The
+20-shuffle null was `+0.104% ± 0.204%`; the fade edge was within one standard
+deviation.
+
+Verdict: **FADE WEAK / INCONCLUSIVE — NOISE-INDISTINGUISHABLE**. The direct
+bottom tail looked bad, but the inverse edge was small, gross, frictionless,
+and indistinguishable from the null. There is no basis for shorting or fading
+wallets with capital.
+
+### Timeliness markout diagnostic — 2026-08-13
+
+A second pivot tested whether wallets are timely rather than correct at final
+settlement. For each market trade, the gross markout was measured against the
+next same-market, same-outcome trade at or after one hour. Wallets were ranked
+on Period-A markout and measured on Period B using the same 600-A/593-B batched
+market universe. Batch clipping and errors were zero.
+
+The markout universe had 412 eligible-A wallets. The top-50 cohort had 30 B
+wallets and ROI `-3.585%`; the all-eligible B population had 245 wallets and
+ROI `-0.464%`. Edge: `-3.121` percentage points. The shuffled null was
+`-0.262% ± 0.751%`; the real edge was outside the null band.
+
+Verdict: **MARKOUT THESIS REJECTED** for this one-hour, high-volume market
+sample. The metric is a gross trade-markout proxy, not a fill model; spread,
+fees, and follower latency would not improve the result. It is not a universal
+claim about all possible horizons or market categories, but it removes the
+most promising immediate pivot from the current build queue.
+
+### Market calibration diagnostic — 2026-08-13
+
+The first non-wallet hypothesis tested fixed-horizon market-price calibration.
+For each selected market, the last observed outcome-0 trade at or before 24
+hours before close was compared with the resolved outcome. The 600-A/593-B
+batched market universe had zero batch clipping and zero batch errors.
+
+Period B Brier score was `0.03786` versus the naive 0.5 baseline Brier score
+`0.25`; log loss was `0.1392`. The average observed outcome rate exceeded the
+average quoted probability by `2.337` percentage points. This shows that the
+market price contains substantial predictive information and a small systematic
+bias in this selected sample, but it is not yet a trading result: the price
+observation is a last-trade proxy, the sample is volume-selected, and spread,
+fees, slippage, and correction stability are not tested.
+
+Next calibration measurement, if pursued, must fit any correction on Period A
+only and test it unchanged in Period B, then compare net realized returns with
+spread and fees. Do not convert the 2.337-point descriptive bias directly into
+an execution claim.
+
+### Calibration correction audit — 2026-08-13
+
+The first correction implementation exposed a degenerate permutation null: a
+global correction preserved the same trade direction under every shuffle. That
+result was invalid and was not accepted. The correction test was hardened to
+fit five probability-bin corrections on A and permute outcomes across bins.
+
+The corrected run produced 70 B trades after a 2pp minimum edge and 200bps
+cost assumption. Net ROI was `+3.241%`, but the correction improved Brier by
+only `0.000162` and the trade null remained degenerate because the thresholded
+trade set did not change under the permutations.
+
+Verdict: **NO ACTIONABLE CALIBRATION EDGE**. The descriptive calibration bias
+is real enough to measure, but the correction/trading test is not identified by
+the current null and the Brier improvement is economically negligible. Do not
+claim support or deploy a correction from this run.
+
+### Final operator run — r10 — 2026-08-13
+
+The operator reproduced the batched market-first pipeline from
+`Slipstream-r10` with 300 sampled wallets, 600 A markets, 593 B markets,
+batch size 20, 24-hour calibration horizon, and a 2pp correction threshold
+with 200bps assumed cost.
+
+Integrity checks: 26 tests passed, 6/6 API checks passed, 2,099 clean retained
+resolutions, 1,506 rankable A resolutions, one configured market exclusion, and
+no reported batch clipping or batch errors.
+
+Main persistence result: 61 eligible-A wallets; top-50 cohort; 18 cohort B
+wallets and 23 population B wallets. Cohort gross ROI B was `-6.461%`,
+population gross ROI B was `-7.284%`, and edge was `+0.824` percentage points.
+The null was `-1.644% ± 5.038%`; the edge was noise-indistinguishable.
+
+Calibration correction result: 70 B trades, `+3.241%` net ROI under the
+predeclared 2pp edge and 200bps cost assumptions, but the trading permutation
+null was degenerate (`SD=0`). Brier improvement was only `0.000159`. The
+correction is not identified and is not an actionable result.
+
+Final decision: close the wallet-following, wallet-fading, wallet-markout, and
+calibration-correction branches. Preserve the repository as a completed,
+negative/inconclusive research artifact. No follower, fade strategy, notifier,
+capture layer, or execution system is authorized from these findings.

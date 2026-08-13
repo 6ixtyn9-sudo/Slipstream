@@ -1,146 +1,274 @@
-"""Polymarket public API adapter.
-
-Contract (same shape as Edge-Factory's source adapters):
-  plain functions, no classes, no normalize() methods, return list[dict].
-
-All endpoints here are PUBLIC and need NO authentication. Verified live
-2026-07-28. Trading would need py-clob-client + a Polygon key; nothing in
-this module trades.
-"""
+"""Read-only adapters for the public Polymarket APIs."""
 from __future__ import annotations
 
 import json
+import math
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from typing import Any
 
 from slipstream.config import (
     CLOB_BASE,
     DATA_BASE,
+    DATA_OFFSET_LIMIT,
+    DATA_PAGE_SIZE,
     GAMMA_BASE,
+    GAMMA_PAGE_SIZE,
     MAX_RETRIES,
     REQUEST_DELAY_SEC,
     REQUEST_TIMEOUT_SEC,
-    RESOLVED_PRICES,
 )
 
-HEADERS = {"User-Agent": "slipstream-research/0.1 (public API, read-only)"}
+HEADERS = {"User-Agent": "slipstream-research/0.2 (public API, read-only)"}
 
 
-def _get(url: str, retries: int = MAX_RETRIES):
-    """GET JSON with polite retry/backoff. Raises on final failure."""
+def _get(url: str, retries: int = MAX_RETRIES) -> Any:
+    """GET a JSON endpoint with bounded retry and polite pacing."""
+    last_error: Exception | None = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers=HEADERS)
-            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SEC) as r:
-                data = json.loads(r.read().decode("utf-8", "replace"))
+            request = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SEC) as response:
+                payload = json.loads(response.read().decode("utf-8", "replace"))
             time.sleep(REQUEST_DELAY_SEC)
-            return data
-        except Exception:
-            if attempt == retries - 1:
+            return payload
+        except urllib.error.HTTPError as error:
+            last_error = error
+            if attempt + 1 == retries:
+                raise
+            retry_after = error.headers.get("Retry-After") if error.headers else None
+            try:
+                wait = max(1.5 * (attempt + 1), float(retry_after or 0))
+            except (TypeError, ValueError):
+                wait = 1.5 * (attempt + 1)
+            time.sleep(wait)
+        except Exception as error:
+            last_error = error
+            if attempt + 1 == retries:
                 raise
             time.sleep(1.5 * (attempt + 1))
-    return None
+    raise RuntimeError("request failed") from last_error
 
 
-# ── Gamma: market discovery + resolution truth ─────────────────────────
+def fetch_markets(
+    limit: int = GAMMA_PAGE_SIZE,
+    closed: bool | None = None,
+    offset: int = 0,
+    recent_first: bool = True,
+) -> list[dict]:
+    """Return one Gamma market page.
 
-def fetch_markets(limit: int = 500, closed: bool | None = None, offset: int = 0,
-                  recent_first: bool = True) -> list[dict]:
-    """List markets. closed=True gives resolved markets (our ground truth).
-
-    recent_first=True orders by endDate desc. This is NOT cosmetic:
-
-        default order   n=40  resolvable=0   all-zero=23  fractional=17
-        recent endDate  n=40  resolvable=40  all-zero=0   fractional=0
-
-    Gamma's default ordering surfaces 2020-era markets whose `outcomePrices`
-    have degraded to ["0","0"] or to tiny floats like 1.01e-6 — resolution
-    truth is NOT recoverable for them. Measured 2026-07-28. Any wallet
-    scoring run must therefore be restricted to the modern era, and the
-    usable-history boundary must be established before ranking anything.
+    Gamma currently caps this listing at 100 rows even when a larger limit is
+    requested. Callers must advance by the number of rows actually returned.
+    ``endDate`` is retained as the ordering field because it is the stable
+    public listing order; boundary analysis uses ``closedTime`` for chronology.
     """
-    q = {"limit": limit, "offset": offset}
+    query: dict[str, str | int] = {"limit": limit, "offset": offset}
     if closed is not None:
-        q["closed"] = str(closed).lower()
+        query["closed"] = str(closed).lower()
     if recent_first:
-        q["order"] = "endDate"
-        q["ascending"] = "false"
-    data = _get(f"{GAMMA_BASE}/markets?{urllib.parse.urlencode(q)}")
-    return data if isinstance(data, list) else []
+        query["order"] = "endDate"
+        query["ascending"] = "false"
+    payload = _get(f"{GAMMA_BASE}/markets?{urllib.parse.urlencode(query)}")
+    return payload if isinstance(payload, list) else []
+
+
+def _is_closed(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() == "true"
 
 
 def resolution_of(market: dict) -> int | None:
-    """Return winning outcome index, or None if not cleanly resolved.
+    """Return the uniquely winning outcome index or ``None``.
 
-    Gamma `outcomePrices` on a closed market is ["0","1"] or ["1","0"].
-    Verified 2026-07-28: 20/20 recently-closed markets resolvable.
-    Anything ambiguous returns None and MUST be excluded from scoring rather
-    than guessed at.
+    A market is usable only when it is closed and every outcome price is an
+    exact binary settlement value. Fractional, all-zero, malformed, and still
+    open rows are deliberately excluded rather than guessed.
     """
-    if not market.get("closed"):
+    if not _is_closed(market.get("closed")):
         return None
-    raw = market.get("outcomePrices")
+    raw_prices = market.get("outcomePrices")
     try:
-        prices = json.loads(raw) if isinstance(raw, str) else raw
-    except (TypeError, ValueError):
+        prices = json.loads(raw_prices) if isinstance(raw_prices, str) else raw_prices
+    except (TypeError, ValueError, json.JSONDecodeError):
         return None
-    if not prices or not all(str(p) in RESOLVED_PRICES for p in prices):
+    if not isinstance(prices, list) or len(prices) < 2:
         return None
-    winners = [i for i, p in enumerate(prices) if float(p) == 1.0]
-    return winners[0] if len(winners) == 1 else None
+
+    numeric: list[float] = []
+    for value in prices:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(number) or number not in (0.0, 1.0):
+            return None
+        numeric.append(number)
+
+    winners = [index for index, value in enumerate(numeric) if value == 1.0]
+    if len(winners) != 1:
+        return None
+    return winners[0]
 
 
-# ── Data API: the whole point — per-wallet trade history ───────────────
+def fetch_trades(
+    user: str | None = None,
+    limit: int = DATA_PAGE_SIZE,
+    offset: int = 0,
+    market: str | None = None,
+    start: int | None = None,
+    end: int | None = None,
+    taker_only: bool = False,
+) -> list[dict]:
+    """Return public trades for a user, market, or the public feed.
 
-def fetch_trades(user: str | None = None, limit: int = 500,
-                 offset: int = 0) -> list[dict]:
-    """Public trade feed. With `user=` it is one wallet's history.
-
-    Verified paginating: limit=500&offset=0 and offset=500 both returned
-    full pages for a sampled wallet.
-
-    Fields: proxyWallet, side, size, price, timestamp, conditionId, slug,
-    outcome, outcomeIndex, transactionHash, title, eventSlug.
+    ``taker_only=False`` is intentional: wallet attribution needs maker and
+    taker fills, not just taker-side rows. ``start`` and ``end`` are epoch
+    seconds and make historical windows explicit instead of relying on the
+    endpoint's moving default window. User and market filters are mutually
+    exclusive at the API; this adapter rejects that combination locally.
     """
-    q: dict = {"limit": limit, "offset": offset}
+    if user and market:
+        raise ValueError("user and market filters are mutually exclusive")
+    query: dict[str, str | int | bool] = {
+        "limit": limit,
+        "offset": offset,
+        "takerOnly": str(taker_only).lower(),
+    }
     if user:
-        q["user"] = user
-    data = _get(f"{DATA_BASE}/trades?{urllib.parse.urlencode(q)}")
-    return data if isinstance(data, list) else []
+        query["user"] = user
+    if market:
+        query["market"] = market
+    if start is not None:
+        query["start"] = start
+    if end is not None:
+        query["end"] = end
+    payload = _get(f"{DATA_BASE}/trades?{urllib.parse.urlencode(query)}")
+    return payload if isinstance(payload, list) else []
 
 
-def fetch_wallet_history(user: str, max_trades: int = 5000) -> list[dict]:
-    """Page through one wallet's full history up to max_trades."""
-    out: list[dict] = []
+def fetch_wallet_history(
+    user: str,
+    max_trades: int = 10_000,
+    start: int | None = 1,
+    end: int | None = None,
+    taker_only: bool = False,
+) -> list[dict]:
+    """Page one wallet's history inside an optional timestamp window.
+
+    The Data API has a finite offset budget. A caller that needs more than
+    that budget must split the time window and call this function again; the
+    function fails loudly instead of silently returning a clipped history.
+    """
+    if max_trades <= 0:
+        return []
+    rows: list[dict] = []
     offset = 0
-    page = 500
-    while len(out) < max_trades:
-        batch = fetch_trades(user=user, limit=page, offset=offset)
+    while len(rows) < max_trades:
+        page_limit = min(DATA_PAGE_SIZE, max_trades - len(rows))
+        if offset > DATA_OFFSET_LIMIT:
+            raise RuntimeError(
+                f"wallet history exceeded API offset limit {DATA_OFFSET_LIMIT}; split the time window"
+            )
+        batch = fetch_trades(
+            user=user,
+            limit=page_limit,
+            offset=offset,
+            start=start,
+            end=end,
+            taker_only=taker_only,
+        )
         if not batch:
             break
-        out.extend(batch)
-        if len(batch) < page:
+        rows.extend(batch)
+        offset += len(batch)
+        if len(batch) < page_limit:
             break
-        offset += page
-    return out[:max_trades]
+    return rows[:max_trades]
 
 
-# ── CLOB: order books (needed later for the maker thesis, not for Q2) ──
+def fetch_market_history(
+    market: str,
+    max_trades: int = 10_000,
+    start: int | None = 1,
+    end: int | None = None,
+    taker_only: bool = False,
+) -> list[dict]:
+    """Page trades for one condition ID inside an optional time window."""
+    if max_trades <= 0:
+        return []
+    rows: list[dict] = []
+    offset = 0
+    while len(rows) < max_trades:
+        page_limit = min(DATA_PAGE_SIZE, max_trades - len(rows))
+        if offset > DATA_OFFSET_LIMIT:
+            raise RuntimeError(
+                f"market history exceeded API offset limit {DATA_OFFSET_LIMIT}; split the time window"
+            )
+        batch = fetch_trades(
+            market=market,
+            limit=page_limit,
+            offset=offset,
+            start=start,
+            end=end,
+            taker_only=taker_only,
+        )
+        if not batch:
+            break
+        rows.extend(batch)
+        offset += len(batch)
+        if len(batch) < page_limit:
+            break
+    return rows[:max_trades]
+
+
+def fetch_market_batch_history(
+    market_ids: list[str],
+    max_trades: int = 10_000,
+    start: int | None = 1,
+    end: int | None = None,
+    taker_only: bool = False,
+) -> list[dict]:
+    """Return trades for several condition IDs in one Data API query."""
+    if not market_ids or max_trades <= 0:
+        return []
+    rows: list[dict] = []
+    offset = 0
+    market_filter = ",".join(str(condition_id) for condition_id in market_ids)
+    while len(rows) < max_trades:
+        page_limit = min(DATA_PAGE_SIZE, max_trades - len(rows))
+        if offset > DATA_OFFSET_LIMIT:
+            raise RuntimeError(
+                f"market batch exceeded API offset limit {DATA_OFFSET_LIMIT}; reduce batch size"
+            )
+        batch = fetch_trades(
+            market=market_filter,
+            limit=page_limit,
+            offset=offset,
+            start=start,
+            end=end,
+            taker_only=taker_only,
+        )
+        if not batch:
+            break
+        rows.extend(batch)
+        offset += len(batch)
+        if len(batch) < page_limit:
+            break
+    return rows[:max_trades]
+
 
 def fetch_book(token_id: str) -> dict:
-    """Current order book depth for one token.
-
-    NOTE: /orderbook-history is DEAD platform-wide since ~2026-02-20 and
-    returns empty for any recent window. Book depth CANNOT be backfilled —
-    if maker viability is ever assessed, snapshots must be recorded FORWARD
-    from day one. See HANDOVER constraint 1, and the Price 38%-fill-rate
-    lesson that motivates it.
-    """
-    return _get(f"{CLOB_BASE}/book?token_id={token_id}") or {}
+    """Return the current public order book for one token."""
+    return _get(f"{CLOB_BASE}/book?{urllib.parse.urlencode({'token_id': token_id})}") or {}
 
 
 def fetch_reward_markets(limit: int = 500) -> list[dict]:
-    """Reward-eligible markets, carrying rewards{rates,min_size,max_spread}."""
-    data = _get(f"{CLOB_BASE}/sampling-markets?limit={limit}")
-    return (data or {}).get("data", [])
+    """Return reward-eligible markets from the public CLOB endpoint."""
+    payload = _get(f"{CLOB_BASE}/sampling-markets?limit={limit}")
+    if isinstance(payload, dict):
+        return payload.get("data", []) or []
+    return payload if isinstance(payload, list) else []

@@ -4,8 +4,6 @@ version = "0.1.0"
 description = "Prediction-market research lab. Rank traders, not outcomes."
 requires-python = ">=3.11"
 dependencies = [
-    "pandas>=2.2",
-    "numpy>=1.26",
     "python-dotenv>=1.0",
 ]
 

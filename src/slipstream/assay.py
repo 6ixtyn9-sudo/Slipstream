@@ -120,7 +120,7 @@ def score_wallet(wallet: str, positions: list[dict], min_n: int = 30) -> WalletS
     returned = sum(float(p["payout"]) for p in positions)
     pnl = returned - staked
     roi = (pnl / staked) if staked > 0 else 0.0
-    markets = len({p["slug"] for p in positions})
+    markets = len({p.get("conditionId") or p.get("slug") for p in positions})
 
     return WalletScore(
         wallet=wallet,
