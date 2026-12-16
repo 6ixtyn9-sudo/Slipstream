@@ -1,6 +1,6 @@
 # Slipstream — Current Agent Brief
 
-Date: 2026-08-13
+Date: 2026-12-16
 
 Read `HANDOVER.md` before changing code. `HANDOVER.md` is the single source
 of truth for the thesis, dated findings, API constraints, repair history, and
@@ -12,8 +12,9 @@ not duplicate the handover.
 - The repository has been repaired and is read-only research code.
 - No credentials, wallet key, capital, order placement, or execution code is
   permitted.
-- `PYTHONPATH=src python3 -m pytest -q` passes 24 tests.
-- `PYTHONPATH=src python3 scripts/probe_polymarket.py` passes 6/6 checks.
+- `.venv/bin/python -m pytest -q` passes 42 offline tests.
+- The last live public probe passed 6/6 on 2026-08-13; it predates the new
+  `/v2/trades` history adapter and does **not** validate that route.
 - The live resolution boundary is `2025-10-01` from the latest boundary scan.
 - `localdata/persistence_report.json` is diagnostic evidence, not proof of
   wallet skill.
@@ -32,10 +33,12 @@ not duplicate the handover.
 - Configured oracle-market exclusions are applied to the scoring universe.
 - ROI is explicitly labeled gross before fees and rebates.
 - Explicit market-first backfill mode with clipping and selection-bias fields.
-- Data API pages use the current larger public page size, respect Retry-After,
-  and wallet scoring checkpoints to `localdata/persistence_progress.jsonl`.
-- `localdata/persistence_wallets.json` freezes the sampled wallet list for
-  resume.
+- Public wallet and market history now uses Data API `/v2/trades` keyset
+  pagination (1,000-row page cap); the legacy `/trades` offset helper remains
+  for the one-page feed sampler. The new route still needs a bounded live probe.
+- Wallet scoring checkpoints use an atomic sidecar byte watermark for
+  `localdata/persistence_progress.jsonl`; resume truncates uncommitted tail
+  bytes. `localdata/persistence_wallets.json` freezes the sampled wallet list.
 
 ## Run sequence
 

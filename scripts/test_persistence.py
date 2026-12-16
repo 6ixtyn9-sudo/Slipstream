@@ -7,7 +7,9 @@ import bisect
 import hashlib
 import json
 import math
+import os
 import random
+import tempfile
 from collections import defaultdict
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -26,6 +28,7 @@ from slipstream.sources.polymarket import (
 
 REPORT_PATH = Path("localdata/persistence_report.json")
 CHECKPOINT_PATH = Path("localdata/persistence_progress.jsonl")
+CHECKPOINT_STATE_PATH = Path("localdata/persistence_progress.state.json")
 WALLET_SAMPLE_PATH = Path("localdata/persistence_wallets.json")
 PAGE_LIMIT = 10_000
 
@@ -529,44 +532,182 @@ def checkpoint_signature(args: argparse.Namespace, wallets: set[str]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def load_checkpoint(signature: str) -> dict[str, dict]:
-    if not CHECKPOINT_PATH.exists():
-        return {}
+def _fsync_directory(path: Path) -> None:
+    """Best-effort directory sync after atomic replacement."""
     try:
-        lines = CHECKPOINT_PATH.read_text().splitlines()
-        if not lines:
-            return {}
-        metadata = json.loads(lines[0])
-        if metadata.get("kind") != "meta" or metadata.get("signature") != signature:
-            return {}
-        records: dict[str, dict] = {}
-        for line in lines[1:]:
-            record = json.loads(line)
-            if record.get("kind") == "wallet" and record.get("wallet"):
-                records[str(record["wallet"])] = record
-        return records
-    except (OSError, json.JSONDecodeError, TypeError):
-        return {}
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
 
 
-def start_checkpoint(signature: str) -> None:
-    CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CHECKPOINT_PATH.write_text(
-        json.dumps(
-            {
-                "kind": "meta",
-                "signature": signature,
-                "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        + "\n"
+def _atomic_replace(path: Path, payload: bytes) -> None:
+    """Write and fsync a sibling temp file before atomically replacing ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        _fsync_directory(path.parent)
+    finally:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _write_checkpoint_state(signature: str, committed_bytes: int) -> None:
+    state = {
+        "kind": "state",
+        "signature": signature,
+        "committed_bytes": committed_bytes,
+    }
+    _atomic_replace(
+        CHECKPOINT_STATE_PATH,
+        (json.dumps(state, sort_keys=True) + "\n").encode("utf-8"),
     )
 
 
-def append_checkpoint(record: dict) -> None:
-    CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with CHECKPOINT_PATH.open("a") as handle:
-        handle.write(json.dumps(record) + "\n")
+def _read_checkpoint_records(payload: bytes) -> tuple[str, dict[str, dict]]:
+    if not payload or not payload.endswith(b"\n"):
+        raise RuntimeError("persistence checkpoint ends in an uncommitted partial line")
+    try:
+        lines = payload.decode("utf-8").splitlines()
+        metadata = json.loads(lines[0])
+    except (UnicodeDecodeError, json.JSONDecodeError, IndexError) as error:
+        raise RuntimeError("persistence checkpoint metadata is corrupt") from error
+    if not isinstance(metadata, dict) or metadata.get("kind") != "meta":
+        raise RuntimeError("persistence checkpoint metadata is invalid")
+    signature = metadata.get("signature")
+    if not isinstance(signature, str) or not signature:
+        raise RuntimeError("persistence checkpoint has no run signature")
+
+    records: dict[str, dict] = {}
+    for line in lines[1:]:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as error:
+            message = "persistence checkpoint contains a corrupt committed record"
+            raise RuntimeError(message) from error
+        if not isinstance(record, dict):
+            raise TypeError("persistence checkpoint records must be objects")
+        if record.get("kind") == "wallet" and record.get("wallet"):
+            records[str(record["wallet"])] = record
+    return signature, records
+
+
+def _truncate_checkpoint(size: int) -> None:
+    with CHECKPOINT_PATH.open("r+b") as handle:
+        handle.truncate(size)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def load_checkpoint(signature: str) -> dict[str, dict]:
+    """Load only committed JSONL records and discard any uncommitted tail.
+
+    The sidecar's byte watermark is replaced atomically after each durable
+    append. A missing sidecar denotes a pre-watermark checkpoint and is
+    migrated using its complete newline-terminated records.
+    """
+    if not CHECKPOINT_PATH.exists():
+        return {}
+    try:
+        payload = CHECKPOINT_PATH.read_bytes()
+    except OSError as error:
+        raise RuntimeError("could not read persistence checkpoint") from error
+
+    if CHECKPOINT_STATE_PATH.exists():
+        try:
+            state = json.loads(CHECKPOINT_STATE_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise RuntimeError("persistence checkpoint state is corrupt") from error
+        if (
+            not isinstance(state, dict)
+            or state.get("kind") != "state"
+            or not isinstance(state.get("signature"), str)
+            or type(state.get("committed_bytes")) is not int
+            or state["committed_bytes"] <= 0
+        ):
+            raise RuntimeError("persistence checkpoint state is invalid")
+        if state["signature"] != signature:
+            return {}
+        committed_bytes = state["committed_bytes"]
+        if committed_bytes > len(payload):
+            raise RuntimeError("persistence checkpoint is shorter than its committed watermark")
+        committed = payload[:committed_bytes]
+        if not committed.endswith(b"\n"):
+            raise RuntimeError("persistence checkpoint watermark is not at a record boundary")
+        if committed_bytes < len(payload):
+            _truncate_checkpoint(committed_bytes)
+        stored_signature, records = _read_checkpoint_records(committed)
+        if stored_signature != signature:
+            raise RuntimeError("persistence checkpoint state and metadata signatures disagree")
+        return records
+
+    # Upgrade the earlier JSONL-only format. A crash may have left only the
+    # final record incomplete; retain every complete record before that tail.
+    complete_bytes = payload.rfind(b"\n") + 1
+    if complete_bytes == 0:
+        return {}
+    if complete_bytes < len(payload):
+        _truncate_checkpoint(complete_bytes)
+    stored_signature, records = _read_checkpoint_records(payload[:complete_bytes])
+    if stored_signature != signature:
+        return {}
+    _write_checkpoint_state(signature, complete_bytes)
+    return records
+
+
+def start_checkpoint(signature: str) -> None:
+    metadata = {
+        "kind": "meta",
+        "signature": signature,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    payload = (json.dumps(metadata, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_replace(CHECKPOINT_PATH, payload)
+    _write_checkpoint_state(signature, len(payload))
+
+
+def append_checkpoint(record: dict, signature: str) -> None:
+    """Durably append one record, then atomically advance its byte watermark."""
+    if not CHECKPOINT_PATH.exists() or not CHECKPOINT_STATE_PATH.exists():
+        raise RuntimeError("persistence checkpoint must be initialized before appending")
+    try:
+        state = json.loads(CHECKPOINT_STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError("persistence checkpoint state is corrupt") from error
+    if (
+        not isinstance(state, dict)
+        or state.get("kind") != "state"
+        or state.get("signature") != signature
+        or type(state.get("committed_bytes")) is not int
+        or state["committed_bytes"] <= 0
+    ):
+        raise RuntimeError("persistence checkpoint state does not match this run")
+
+    committed_bytes = state["committed_bytes"]
+    line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    with CHECKPOINT_PATH.open("r+b") as handle:
+        handle.seek(0, 2)
+        if handle.tell() < committed_bytes:
+            raise RuntimeError("persistence checkpoint is shorter than its committed watermark")
+        handle.seek(committed_bytes)
+        handle.truncate()
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+    _write_checkpoint_state(signature, committed_bytes + len(line))
 
 
 def analyze_fade(
@@ -1509,7 +1650,8 @@ def main() -> int:
                         "wallet": wallet,
                         "status": "error",
                         "error": f"{type(error).__name__}: {error}",
-                    }
+                    },
+                    checkpoint_sig,
                 )
                 print(f"  wallet {index}/{len(wallet_list)} failed: {wallet[:12]}... {error}")
                 continue
@@ -1526,7 +1668,8 @@ def main() -> int:
                     "score_b": score_b.to_dict(),
                     "skips": skips,
                     "truncated": truncated,
-                }
+                },
+                checkpoint_sig,
             )
             checkpoint_records[wallet] = {
                 "kind": "wallet",
