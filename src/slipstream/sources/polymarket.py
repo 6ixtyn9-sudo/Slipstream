@@ -7,13 +7,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from typing import Any
 
 from slipstream.config import (
     CLOB_BASE,
     DATA_BASE,
-    DATA_OFFSET_LIMIT,
     DATA_PAGE_SIZE,
+    DATA_V2_PAGE_SIZE,
     GAMMA_BASE,
     GAMMA_PAGE_SIZE,
     MAX_RETRIES,
@@ -123,8 +124,10 @@ def fetch_trades(
     end: int | None = None,
     taker_only: bool = False,
 ) -> list[dict]:
-    """Return public trades for a user, market, or the public feed.
+    """Return one legacy offset-based ``/trades`` page.
 
+    Multi-page wallet and market histories use :func:`fetch_trades_v2_page`;
+    this helper remains for one-page feed sampling and explicit offset probes.
     ``taker_only=False`` is intentional: wallet attribution needs maker and
     taker fills, not just taker-side rows. ``start`` and ``end`` are epoch
     seconds and make historical windows explicit instead of relying on the
@@ -150,6 +153,146 @@ def fetch_trades(
     return payload if isinstance(payload, list) else []
 
 
+_V2_TRADE_FIELD_ALIASES = {
+    "proxy_wallet": "proxyWallet",
+    "condition_id": "conditionId",
+    "outcome_index": "outcomeIndex",
+    "transaction_hash": "transactionHash",
+}
+
+
+def _condition_filter(condition_ids: str | Sequence[str]) -> str:
+    """Normalize the SDK-compatible condition_id filter (maximum 20 IDs)."""
+    values = condition_ids.split(",") if isinstance(condition_ids, str) else list(condition_ids)
+    distinct: list[str] = []
+    for value in values:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("condition_id values must be non-empty strings")
+        normalized = value.strip()
+        if normalized not in distinct:
+            distinct.append(normalized)
+    if not distinct:
+        raise ValueError("condition_id must contain at least one ID")
+    if len(distinct) > 20:
+        raise ValueError("condition_id accepts at most 20 distinct IDs")
+    return ",".join(distinct)
+
+
+def fetch_trades_v2_page(
+    user: str | None = None,
+    condition_id: str | Sequence[str] | None = None,
+    start: int | None = None,
+    end: int | None = None,
+    taker_only: bool = False,
+    cursor: str | None = None,
+    limit: int = DATA_V2_PAGE_SIZE,
+) -> tuple[list[dict], str | None]:
+    """Fetch one validated keyset page from the public Data API ``/v2/trades``.
+
+    Returns normalized trade rows and the opaque server cursor for the next
+    page (``None`` means the window is complete). The API's cursor must be
+    treated as opaque; do not increment offsets or synthesize cursor values.
+    """
+    if type(limit) is not int or not 1 <= limit <= DATA_V2_PAGE_SIZE:
+        raise ValueError(f"limit must be an integer from 1 to {DATA_V2_PAGE_SIZE}")
+    if user is not None and (not isinstance(user, str) or not user.strip()):
+        raise ValueError("user must be a non-empty string")
+    if user and condition_id is not None:
+        raise ValueError("user and condition_id filters are mutually exclusive")
+    if type(taker_only) is not bool:
+        raise ValueError("taker_only must be a boolean")
+    for name, value in (("start", start), ("end", end)):
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"{name} must be a non-negative integer epoch timestamp")
+    if start is not None and end is not None and start > end:
+        raise ValueError("start must be less than or equal to end")
+    if cursor is not None and (not isinstance(cursor, str) or not cursor):
+        raise ValueError("cursor must be a non-empty string")
+
+    query: dict[str, str | int] = {
+        "limit": limit,
+        "taker_only": str(taker_only).lower(),
+    }
+    if user:
+        query["user"] = user
+    if condition_id is not None:
+        query["condition_id"] = _condition_filter(condition_id)
+    if start is not None:
+        query["start"] = start
+    if end is not None:
+        query["end"] = end
+    if cursor is not None:
+        query["cursor"] = cursor
+
+    payload = _get(f"{DATA_BASE}/v2/trades?{urllib.parse.urlencode(query)}")
+    if not isinstance(payload, dict):
+        raise TypeError("Data API /v2/trades response must be an object")
+    data = payload.get("data")
+    pagination = payload.get("pagination")
+    if not isinstance(data, list) or not isinstance(pagination, dict):
+        raise TypeError("Data API /v2/trades requires data and pagination fields")
+    has_more = pagination.get("has_more")
+    if type(has_more) is not bool or "next_cursor" not in pagination:
+        raise RuntimeError("Data API /v2/trades returned invalid pagination metadata")
+    next_cursor = pagination["next_cursor"]
+    if next_cursor is not None and (not isinstance(next_cursor, str) or not next_cursor):
+        raise RuntimeError("Data API /v2/trades returned an invalid next_cursor")
+    if has_more != (next_cursor is not None):
+        raise RuntimeError("Data API /v2/trades has_more and next_cursor disagree")
+
+    rows: list[dict] = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise TypeError("Data API /v2/trades data rows must be objects")
+        row = dict(item)
+        for source, target in _V2_TRADE_FIELD_ALIASES.items():
+            if source in row and target not in row:
+                row[target] = row[source]
+        rows.append(row)
+    return rows, next_cursor
+
+
+def _fetch_trades_v2_history(
+    max_trades: int,
+    *,
+    user: str | None = None,
+    condition_id: str | Sequence[str] | None = None,
+    start: int | None = 1,
+    end: int | None = None,
+    taker_only: bool = False,
+) -> list[dict]:
+    if type(max_trades) is not int:
+        raise ValueError("max_trades must be an integer")
+    if max_trades <= 0:
+        return []
+
+    rows: list[dict] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    while len(rows) < max_trades:
+        page_limit = min(DATA_V2_PAGE_SIZE, max_trades - len(rows))
+        batch, next_cursor = fetch_trades_v2_page(
+            user=user,
+            condition_id=condition_id,
+            start=start,
+            end=end,
+            taker_only=taker_only,
+            cursor=cursor,
+            limit=page_limit,
+        )
+        remaining = max_trades - len(rows)
+        rows.extend(batch[:remaining])
+        if next_cursor is None:
+            break
+        if not batch:
+            raise RuntimeError("Data API /v2/trades returned an empty page with has_more=true")
+        if next_cursor in seen_cursors:
+            raise RuntimeError("Data API /v2/trades repeated a pagination cursor")
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    return rows
+
+
 def fetch_wallet_history(
     user: str,
     max_trades: int = 10_000,
@@ -157,37 +300,19 @@ def fetch_wallet_history(
     end: int | None = None,
     taker_only: bool = False,
 ) -> list[dict]:
-    """Page one wallet's history inside an optional timestamp window.
+    """Fetch a bounded wallet window through Data API keyset pagination.
 
-    The Data API has a finite offset budget. A caller that needs more than
-    that budget must split the time window and call this function again; the
-    function fails loudly instead of silently returning a clipped history.
+    ``start`` and ``end`` are explicit epoch-second bounds. ``taker_only=False``
+    preserves both maker and taker fills. Unlike the legacy offset route, this
+    path has no client-side offset ceiling; it still stops at ``max_trades``.
     """
-    if max_trades <= 0:
-        return []
-    rows: list[dict] = []
-    offset = 0
-    while len(rows) < max_trades:
-        page_limit = min(DATA_PAGE_SIZE, max_trades - len(rows))
-        if offset > DATA_OFFSET_LIMIT:
-            raise RuntimeError(
-                f"wallet history exceeded API offset limit {DATA_OFFSET_LIMIT}; split the time window"
-            )
-        batch = fetch_trades(
-            user=user,
-            limit=page_limit,
-            offset=offset,
-            start=start,
-            end=end,
-            taker_only=taker_only,
-        )
-        if not batch:
-            break
-        rows.extend(batch)
-        offset += len(batch)
-        if len(batch) < page_limit:
-            break
-    return rows[:max_trades]
+    return _fetch_trades_v2_history(
+        max_trades,
+        user=user,
+        start=start,
+        end=end,
+        taker_only=taker_only,
+    )
 
 
 def fetch_market_history(
@@ -197,32 +322,14 @@ def fetch_market_history(
     end: int | None = None,
     taker_only: bool = False,
 ) -> list[dict]:
-    """Page trades for one condition ID inside an optional time window."""
-    if max_trades <= 0:
-        return []
-    rows: list[dict] = []
-    offset = 0
-    while len(rows) < max_trades:
-        page_limit = min(DATA_PAGE_SIZE, max_trades - len(rows))
-        if offset > DATA_OFFSET_LIMIT:
-            raise RuntimeError(
-                f"market history exceeded API offset limit {DATA_OFFSET_LIMIT}; split the time window"
-            )
-        batch = fetch_trades(
-            market=market,
-            limit=page_limit,
-            offset=offset,
-            start=start,
-            end=end,
-            taker_only=taker_only,
-        )
-        if not batch:
-            break
-        rows.extend(batch)
-        offset += len(batch)
-        if len(batch) < page_limit:
-            break
-    return rows[:max_trades]
+    """Fetch bounded trades for one condition ID using opaque keyset cursors."""
+    return _fetch_trades_v2_history(
+        max_trades,
+        condition_id=market,
+        start=start,
+        end=end,
+        taker_only=taker_only,
+    )
 
 
 def fetch_market_batch_history(
@@ -232,33 +339,16 @@ def fetch_market_batch_history(
     end: int | None = None,
     taker_only: bool = False,
 ) -> list[dict]:
-    """Return trades for several condition IDs in one Data API query."""
+    """Fetch trades for up to 20 condition IDs in one keyset-paginated query."""
     if not market_ids or max_trades <= 0:
         return []
-    rows: list[dict] = []
-    offset = 0
-    market_filter = ",".join(str(condition_id) for condition_id in market_ids)
-    while len(rows) < max_trades:
-        page_limit = min(DATA_PAGE_SIZE, max_trades - len(rows))
-        if offset > DATA_OFFSET_LIMIT:
-            raise RuntimeError(
-                f"market batch exceeded API offset limit {DATA_OFFSET_LIMIT}; reduce batch size"
-            )
-        batch = fetch_trades(
-            market=market_filter,
-            limit=page_limit,
-            offset=offset,
-            start=start,
-            end=end,
-            taker_only=taker_only,
-        )
-        if not batch:
-            break
-        rows.extend(batch)
-        offset += len(batch)
-        if len(batch) < page_limit:
-            break
-    return rows[:max_trades]
+    return _fetch_trades_v2_history(
+        max_trades,
+        condition_id=market_ids,
+        start=start,
+        end=end,
+        taker_only=taker_only,
+    )
 
 
 def fetch_book(token_id: str) -> dict:

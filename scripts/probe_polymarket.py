@@ -10,8 +10,6 @@ Costs nothing, needs no auth, touches no capital.
 """
 from __future__ import annotations
 
-import sys
-
 from slipstream.sources.polymarket import (
     fetch_book,
     fetch_markets,
@@ -81,7 +79,7 @@ def main() -> int:
         mkts = len({t["slug"] for t in h})
         return f"{len(h)} trades / {mkts} markets for {w[:10]}..."
 
-    results.append(check("data /trades?user= (pagination)", _history))
+    results.append(check("data /v2/trades?user= (keyset pages)", _history))
 
     # 5. Order book depth (for the later maker question)
     def _book():
@@ -111,7 +109,10 @@ def main() -> int:
         if not with_r:
             return f"{len(rm)} sampling markets, none with min_size"
         r = with_r[0]["rewards"]
-        return f"{len(with_r)}/{len(rm)} w/ rewards; e.g. min_size={r.get('min_size')} max_spread={r.get('max_spread')}"
+        return (
+            f"{len(with_r)}/{len(rm)} w/ rewards; "
+            f"e.g. min_size={r.get('min_size')} max_spread={r.get('max_spread')}"
+        )
 
     results.append(check("clob /sampling-markets (rewards)", _rewards))
 

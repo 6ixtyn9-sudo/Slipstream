@@ -1,5 +1,9 @@
+import json
 from datetime import timezone
 
+import pytest
+
+import scripts.test_persistence as persistence
 from scripts.test_persistence import (
     analyze_calibration,
     dedupe_trades,
@@ -83,3 +87,69 @@ def test_calibration_bins_do_not_double_count_last_bin():
     result = analyze_calibration(markets, trades, {f"c{i}": 0 for i in range(20)}, 86400)
     assert result["calibration_status"] == "complete"
     assert sum(item["n"] for item in result["calibration_bins"]) == 20
+
+
+def set_checkpoint_paths(monkeypatch, tmp_path):
+    monkeypatch.setattr(persistence, "CHECKPOINT_PATH", tmp_path / "progress.jsonl")
+    monkeypatch.setattr(persistence, "CHECKPOINT_STATE_PATH", tmp_path / "progress.state.json")
+
+
+def test_checkpoint_watermark_discards_uncommitted_tail(monkeypatch, tmp_path):
+    set_checkpoint_paths(monkeypatch, tmp_path)
+    signature = "run-signature"
+    record = {"kind": "wallet", "wallet": "wallet-a", "status": "ok"}
+    persistence.start_checkpoint(signature)
+    persistence.append_checkpoint(record, signature)
+    committed_size = json.loads(persistence.CHECKPOINT_STATE_PATH.read_text())["committed_bytes"]
+
+    # Simulate a process stopping after the data append but before state replace.
+    with persistence.CHECKPOINT_PATH.open("ab") as handle:
+        handle.write(b'{"kind":"wallet","wallet":"uncommitted"}\n')
+
+    assert persistence.load_checkpoint(signature) == {"wallet-a": record}
+    assert persistence.CHECKPOINT_PATH.stat().st_size == committed_size
+    assert b"uncommitted" not in persistence.CHECKPOINT_PATH.read_bytes()
+
+
+def test_legacy_checkpoint_migrates_complete_lines_and_drops_torn_tail(monkeypatch, tmp_path):
+    set_checkpoint_paths(monkeypatch, tmp_path)
+    signature = "old-run"
+    metadata = {"kind": "meta", "signature": signature}
+    record = {"kind": "wallet", "wallet": "wallet-b", "status": "error"}
+    complete = (json.dumps(metadata) + "\n" + json.dumps(record) + "\n").encode()
+    persistence.CHECKPOINT_PATH.write_bytes(complete + b'{"kind":"wallet"')
+
+    assert persistence.load_checkpoint(signature) == {"wallet-b": record}
+    assert persistence.CHECKPOINT_PATH.read_bytes() == complete
+    state = json.loads(persistence.CHECKPOINT_STATE_PATH.read_text())
+    assert state["signature"] == signature
+    assert state["committed_bytes"] == len(complete)
+
+
+def test_checkpoint_signature_mismatch_does_not_resume_old_records(monkeypatch, tmp_path):
+    set_checkpoint_paths(monkeypatch, tmp_path)
+    persistence.start_checkpoint("run-a")
+    persistence.append_checkpoint(
+        {"kind": "wallet", "wallet": "wallet-a", "status": "ok"}, "run-a"
+    )
+
+    assert persistence.load_checkpoint("run-b") == {}
+    persistence.start_checkpoint("run-b")
+    assert persistence.load_checkpoint("run-b") == {}
+
+
+def test_checkpoint_rejects_corrupt_committed_record(monkeypatch, tmp_path):
+    set_checkpoint_paths(monkeypatch, tmp_path)
+    signature = "run-signature"
+    persistence.start_checkpoint(signature)
+    persistence.append_checkpoint(
+        {"kind": "wallet", "wallet": "wallet-a", "status": "ok"}, signature
+    )
+    data = persistence.CHECKPOINT_PATH.read_bytes()
+    # Keep the byte count unchanged while breaking JSON inside the committed region.
+    record_line = data.find(b'{"kind":', data.find(b"\n") + 1)
+    data = data[:record_line] + b"[" + data[record_line + 1 :]
+    persistence.CHECKPOINT_PATH.write_bytes(data)
+
+    with pytest.raises(RuntimeError, match="corrupt committed record"):
+        persistence.load_checkpoint(signature)

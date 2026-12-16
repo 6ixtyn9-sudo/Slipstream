@@ -744,3 +744,38 @@ Final decision: close the wallet-following, wallet-fading, wallet-markout, and
 calibration-correction branches. Preserve the repository as a completed,
 negative/inconclusive research artifact. No follower, fade strategy, notifier,
 capture layer, or execution system is authorized from these findings.
+
+---
+
+## Read-only ingestion port — 2026-12-16
+
+A focused public-data adapter improvement was ported after reviewing
+`Polymarket/py-sdk` (MIT) and `warproxxx/poly_data` (GPL-3.0). No SDK dependency
+was added, and no GPL source was copied.
+
+- `fetch_wallet_history`, `fetch_market_history`, and
+  `fetch_market_batch_history` now use the official SDK's `/v2/trades` keyset
+  contract: maximum page size 1,000; opaque `cursor`; and validated
+  `{data, pagination: {has_more, next_cursor}}` responses. V2 snake-case trade
+  identifiers are aliased into the existing camel-case position pipeline.
+  Explicit time bounds, maker+taker inclusion, and caller row caps remain.
+  The legacy single-page `/trades` helper remains for the public-feed sampler;
+  there is no silent offset fallback. SDK `list_account_trades()` is an
+  authenticated CLOB order-fill endpoint, not a substitute for this public
+  wallet-history query.
+- The wallet-result JSONL checkpoint now has an atomically replaced sidecar
+  byte watermark. A result line is fsynced before the committed byte count is
+  atomically advanced. Resume truncates any uncommitted tail; old JSONL-only
+  checkpoints migrate using complete lines. This independently adapts the
+  crash-safe committed-output pattern observed in `poly_data`.
+- Offline tests cover query construction, cursor progression and validation,
+  bounded results, snake-case aliases, and checkpoint interruption/recovery.
+  `42` tests pass. No live Data API request or long research run was made in
+  this port.
+
+This is **Data API v2 keyset pagination**, not the CTF Exchange V2 on-chain
+collector used by `poly_data`. The latter begins after the February 2026 change
+under investigation and cannot establish February coverage. This port does not
+validate that period, resolve the Gabagool22 wallet lead, or authorize trading.
+The Data API `/v2/trades` contract has been adapted from the official SDK source
+but still requires a small live probe before a future bounded audit uses it.
