@@ -1,0 +1,40 @@
+{
+  "generated_utc": "2026-12-16 16:45:26",
+  "tape": {
+    "path": "/home/z/my-project/localdata/gabagool22_tape/trades_full.jsonl",
+    "bytes": 229425563,
+    "sha256": "660aded6a4bb2962cad5cabb6d7ffe7276847c529c8f8883cdbca544877bd9c4"
+  },
+  "meta": {
+    "path": "/home/z/my-project/localdata/gabagool22_tape/meta.json",
+    "sha256": "7cf073db11b69b8f9f02af290068e48a70fda0925fe378b494f31d66a9c214df"
+  },
+  "findings": {
+    "path": "/home/z/my-project/download/gabagool22_tape/audit_findings.md",
+    "bytes": 25997,
+    "sha256": "9982f6e99f5b9cc425b3b7fc9cdb60e7f13d19bbd04e2c6796ac38eb37ad3a73"
+  },
+  "resolutions_cache": {
+    "path": "/home/z/my-project/localdata/gabagool22_tape/resolutions_cache.json",
+    "sha256": "24caa23e343be5f7616b1d90e94dee1d89073d1ae73cf89fcef63135b93265ad"
+  },
+  "logs_cache": {
+    "path": "/home/z/my-project/localdata/gabagool22_tape/logs_cache.json",
+    "sha256": "06e5fd2445c5bfe0feb21bd53019c2a27604de5186c119200c74d7b0a785040e"
+  },
+  "flows_scan": {
+    "path": "/home/z/my-project/localdata/gabagool22_tape/flows_scan.json",
+    "sha256": "f94a5cd871485c9c1860093cab205ed4158ef2b6db7ad46822585f6f18936e1f"
+  },
+  "scripts": {
+    "audit_gabagool22_tape.py": {
+      "path": "/home/z/my-project/scripts/audit_gabagool22_tape.py",
+      "sha256": "911d2fd941e365337c6bddebd2abb6e1d544bacbf526982841623fa837965ec2"
+    },
+    "pull_gabagool22_tape.py": {
+      "path": "/home/z/my-project/scripts/pull_gabagool22_tape.py",
+      "sha256": "8de835b439d7254a2ff1745323315b19244a84f3ef9e82d1ee000d45c9af9d8b"
+    }
+  },
+  "note": "raw data (tape, meta, resolution cache, flow scan) lives in localdata/ (gitignored); findings and this manifest in download/; audit and pull scripts in scripts/ use checkout-relative paths"
+}
