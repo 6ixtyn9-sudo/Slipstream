@@ -19,6 +19,10 @@ __pycache__/
 # must not bloat the repo. Cache them in CI, do not commit them.
 localdata/*
 !localdata/.gitkeep
+!localdata/README.md
+
+# Legacy raw-audit export path: never version the tape or generated caches here.
+download/gabagool22_audit_data/*
 
 *.csv
 *.csv.gz
